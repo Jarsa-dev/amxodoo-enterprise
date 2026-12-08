@@ -76,8 +76,8 @@ class TestPurchaseMatchEnterprise(PurchaseMatchCommon, TransactionCase):
         self.assertEqual(edi_document.sat_state, "valid")
         self.assertEqual(self.document.sat_status, "valid")
 
-    def test_link_existing_bill_edi_document(self):
-        move = self.env["account.move"].create(
+    def _create_manual_bill(self, amount=1422.41):
+        return self.env["account.move"].create(
             {
                 "move_type": "in_invoice",
                 "partner_id": self.vendor.id,
@@ -87,13 +87,89 @@ class TestPurchaseMatchEnterprise(PurchaseMatchCommon, TransactionCase):
                     Command.create(
                         {
                             "name": "Captured by hand",
-                            "price_unit": 1422.41,
+                            "price_unit": amount,
                             "tax_ids": [Command.set(self.tax.ids)],
                         }
                     )
                 ],
             }
         )
+
+    def _create_bill_with_xml(self, document=None, amount=1422.41):
+        """A bill with the XML of the CFDI uploaded by hand, not linked."""
+        document = document or self.document
+        move = self._create_manual_bill(amount)
+        with patch(_FETCH, return_value={"value": "valid"}):
+            document.action_purchase_link_bill(move.id, force=True)
+        document._sat_write({"vendor_bill_id": False})
+        self.assertEqual(move.l10n_mx_edi_cfdi_uuid, document.uuid)
+        return move
+
+    def _bill_ids(self, document=None):
+        return [
+            values["id"] for values in (document or self.document).get_purchase_bills()
+        ]
+
+    def test_link_bill_with_the_xml(self):
+        move = self._create_bill_with_xml(amount=1000.0)
+        exact = self._create_manual_bill()
+        # Only that bill has its fiscal folio: the CFDI is still billable,
+        # and that bill comes first, even if another total is closer
+        self.assertIn(self.document.id, self._selectable())
+        self.document._check_purchase_reconcilable()
+        self.assertEqual(self._bill_ids(), [move.id, exact.id])
+        # Billed apart, the fiscal folio would be twice
+        with self.assertRaisesRegex(UserError, "link the CFDI to that bill"):
+            self._create_bill()
+        # Nor linked to another bill: the fiscal folio would be twice
+        with self.assertRaisesRegex(UserError, "link the CFDI to that bill"):
+            self.document.action_purchase_link_bill(exact.id, force=True)
+        attachments = move.attachment_ids
+        with patch(_FETCH, return_value={"value": "valid"}):
+            self.document.action_purchase_link_bill(move.id, force=True)
+        # Linked only: its XML is not imported again
+        self.assertEqual(self.document.vendor_bill_id, move)
+        self.assertEqual(move.attachment_ids, attachments)
+        self.assertEqual(len(move.l10n_mx_edi_document_ids), 1)
+        self.assertEqual(
+            len(
+                move.message_ids.filtered(
+                    lambda m: "Bill linked to the SAT CFDI" in (m.body or "")
+                )
+            ),
+            2,
+        )
+
+    def test_fiscal_folio_in_the_bill_of_another_cfdi(self):
+        # The XML of the CFDI uploaded by hand in the bill of another CFDI:
+        # the CFDI cannot be linked to it
+        move = self._create_bill_with_xml()
+        other = self._create_document(
+            "AAAAAAAA-0000-0000-0000-000000000903", folio="903"
+        )
+        other._sat_write({"vendor_bill_id": move.id})
+        self.assertNotIn(self.document.id, self._selectable())
+        with self.assertRaises(UserError) as error:
+            self.document.action_purchase_create_bill()
+        self.assertEqual(
+            str(error.exception),
+            f"The fiscal folio {self.document.uuid} is already registered in "
+            f"{move.display_name}.",
+        )
+
+    def test_bill_with_the_xml_of_another_cfdi(self):
+        other = self._create_document(
+            "AAAAAAAA-0000-0000-0000-000000000901", folio="901"
+        )
+        move = self._create_bill_with_xml(other)
+        self.assertEqual(self._bill_ids(other), [move.id])
+        self.assertNotIn(move.id, self._bill_ids())
+        with self.assertRaisesRegex(UserError, "can only be linked"):
+            self.document.action_purchase_link_bill(move.id, force=True)
+        self.assertFalse(self.document.vendor_bill_id)
+
+    def test_link_existing_bill_edi_document(self):
+        move = self._create_manual_bill()
         with patch(_FETCH, return_value={"value": "valid"}) as fetch:
             self.document.action_purchase_link_bill(move.id)
         fetch.assert_called_once()
@@ -192,17 +268,33 @@ class TestPurchaseMatchEnterprise(PurchaseMatchCommon, TransactionCase):
         # Billed in its own bill: the message of the base module
         with self.assertRaisesRegex(UserError, "cannot be billed"):
             self.document.action_purchase_create_bill()
-        # Unlinked from the bill, the fiscal folio alone blocks it
+        # Unlinked from the bill, the CFDI can only be linked to it again
         self.document._sat_write({"vendor_bill_id": False})
-        self.assertNotIn(self.document.id, self._selectable())
+        self.assertIn(self.document.id, self._selectable())
         second_order = self._create_order()
-        concepts = self.document._get_purchase_concepts()
-        with self.assertRaisesRegex(UserError, "is already registered in"):
-            self.document.action_purchase_match(
-                concepts.ids, second_order.order_line.ids
-            )
-        with self.assertRaisesRegex(UserError, "is already registered in"):
+        with self.assertRaisesRegex(UserError, "link the CFDI to that bill"):
             self.document.action_purchase_create_bill()
+        # In a second bill too, the fiscal folio alone blocks it
+        twin = self._create_manual_bill()
+        twin.flush_recordset()
+        self.env.cr.execute(
+            "UPDATE account_move SET l10n_mx_edi_cfdi_uuid = %s WHERE id = %s",
+            [self.document.uuid, twin.id],
+        )
+        twin.invalidate_recordset()
+        self.assertNotIn(self.document.id, self._selectable())
+        concepts = self.document._get_purchase_concepts()
+        # In two bills: none to link the CFDI to
+        for action in (
+            lambda: self.document.action_purchase_match(
+                concepts.ids, second_order.order_line.ids
+            ),
+            self.document.action_purchase_create_bill,
+        ):
+            with self.assertRaises(UserError) as error:
+                action()
+            self.assertRegex(str(error.exception), r"is already registered in .*\.$")
+            self.assertNotIn("link the CFDI", str(error.exception))
         # A user who does not reconcile gets the access error, not the folio
         user = self.env["res.users"].create(
             {
@@ -214,10 +306,11 @@ class TestPurchaseMatchEnterprise(PurchaseMatchCommon, TransactionCase):
         with self.assertRaises(AccessError):
             self.document.with_user(user).action_purchase_create_bill()
         self.assertFalse(second_order.invoice_ids)
-        # Once its bill is cancelled, the CFDI can be billed again
+        # Once its bills are cancelled, the CFDI can be billed again
         self.order.invoice_ids.with_context(
             l10n_mx_sat_cancel_confirmed=True
         ).button_cancel()
+        twin.button_cancel()
         self.assertIn(self.document.id, self._selectable())
 
     def test_fiscal_folio_in_a_bill_not_readable(self):
@@ -255,10 +348,9 @@ class TestPurchaseMatchEnterprise(PurchaseMatchCommon, TransactionCase):
         )
         self.assertFalse(bill.with_user(user).has_access("read"))
         documents = self.env["l10n_mx_sat.document"].with_user(user)
+        # Still proposed: who can read the bill links the CFDI to it
         result = documents.get_purchase_documents(self.vendor.id, selectable=True)
-        self.assertNotIn(
-            self.document.id, {values["id"] for values in result["records"]}
-        )
+        self.assertIn(self.document.id, {values["id"] for values in result["records"]})
         with self.assertRaises(UserError) as error:
             self.document.with_user(user).action_purchase_create_bill()
         self.assertEqual(

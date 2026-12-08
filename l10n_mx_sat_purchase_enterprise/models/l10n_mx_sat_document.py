@@ -32,7 +32,9 @@ class L10nMxSatDocument(models.Model):
     @api.model
     def _get_used_fiscal_folios(self, company):
         """SQL selecting the fiscal folios, in upper case, already registered
-        in a vendor bill of ``company``, whether the user can read it or not."""
+        in a vendor bill of ``company``, whether the user can read it or not.
+        Not the one of a single bill without SAT CFDI (its XML uploaded by
+        hand): its CFDI can still be linked to it."""
         Move = self.env["account.move"].sudo()
         query = Move._search(
             [
@@ -42,12 +44,22 @@ class L10nMxSatDocument(models.Model):
                 ("l10n_mx_edi_cfdi_uuid", "!=", False),
             ]
         )
-        return query.select(
-            SQL(
-                "UPPER(%s)",
-                Move._field_to_sql(query.table, "l10n_mx_edi_cfdi_uuid", query),
-            )
+        folio = SQL(
+            "UPPER(%s)",
+            Move._field_to_sql(query.table, "l10n_mx_edi_cfdi_uuid", query),
         )
+        query.groupby = folio
+        query.having = SQL(
+            "COUNT(*) > 1 OR BOOL_OR(EXISTS(SELECT 1 FROM %s WHERE %s = %s))",
+            SQL.identifier(self._table),
+            SQL.identifier("vendor_bill_id"),
+            Move._field_to_sql(query.table, "id", query),
+        )
+        return query.select(folio)
+
+    @api.model
+    def _get_fiscal_folio_fields(self):
+        return super()._get_fiscal_folio_fields() + ["l10n_mx_edi_cfdi_uuid"]
 
     def _check_purchase_reconcilable(self):
         # The base check only knows the CFDI is not selectable: tell the bill
@@ -58,36 +70,12 @@ class L10nMxSatDocument(models.Model):
         except AccessError:
             raise
         except UserError:
-            duplicate = (
-                self.env["account.move"]
-                .sudo()
-                .search(
-                    [
-                        ("company_id", "=", self.company_id.id),
-                        ("l10n_mx_edi_cfdi_uuid", "=ilike", self.uuid),
-                        ("state", "!=", "cancel"),
-                        ("id", "!=", self.vendor_bill_id.id),
-                    ],
-                    limit=1,
-                )
-            )
-            if not duplicate:
-                raise
-            # The bill only to the users who can read it
-            if not duplicate.with_env(self.env).has_access("read"):
-                raise UserError(
-                    self.env._(
-                        "The fiscal folio %s is already registered in another bill.",
-                        self.uuid,
-                    )
-                ) from None
-            raise UserError(
-                self.env._(
-                    "The fiscal folio %(uuid)s is already registered in %(move)s.",
-                    uuid=self.uuid,
-                    move=duplicate.display_name,
-                )
-            ) from None
+            # The bill named only to the users who can read it
+            try:
+                self._check_fiscal_folio_bills()
+            except UserError as duplicate:
+                raise duplicate from None
+            raise
 
     def _check_purchase_billable(self):
         rejection = super()._check_purchase_billable()
