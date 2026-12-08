@@ -76,6 +76,46 @@ class TestPurchaseMatchEnterprise(PurchaseMatchCommon, TransactionCase):
         self.assertEqual(edi_document.sat_state, "valid")
         self.assertEqual(self.document.sat_status, "valid")
 
+    def test_link_existing_bill_edi_document(self):
+        move = self.env["account.move"].create(
+            {
+                "move_type": "in_invoice",
+                "partner_id": self.vendor.id,
+                "currency_id": self.mxn.id,
+                "invoice_date": "2026-02-10",
+                "invoice_line_ids": [
+                    Command.create(
+                        {
+                            "name": "Captured by hand",
+                            "price_unit": 1422.41,
+                            "tax_ids": [Command.set(self.tax.ids)],
+                        }
+                    )
+                ],
+            }
+        )
+        with patch(_FETCH, return_value={"value": "valid"}) as fetch:
+            self.document.action_purchase_link_bill(move.id)
+        fetch.assert_called_once()
+        # The XML imported as for a bill created from the CFDI, its lines kept
+        self.assertEqual(self.document.vendor_bill_id, move)
+        self.assertEqual(move.l10n_mx_edi_cfdi_uuid, self.document.uuid)
+        self.assertEqual(move.l10n_mx_edi_document_ids.sat_state, "valid")
+        self.assertEqual(move.invoice_line_ids.mapped("name"), ["Captured by hand"])
+
+    def test_link_existing_bill_cancelled_in_sat(self):
+        move = self.env["account.move"].create(
+            {
+                "move_type": "in_invoice",
+                "partner_id": self.vendor.id,
+                "currency_id": self.mxn.id,
+            }
+        )
+        with patch(_FETCH, return_value={"value": "cancelled"}):
+            action = self.document.action_purchase_link_bill(move.id, force=True)
+        self._assertRejected(action, "is cancelled in the SAT")
+        self.assertFalse(move.l10n_mx_edi_document_ids)
+
     def test_cancelled_in_sat(self):
         self._assertRejected(self._create_bill("cancelled"), "is cancelled in the SAT")
         # The status fetched is kept: the CFDI is no longer proposed

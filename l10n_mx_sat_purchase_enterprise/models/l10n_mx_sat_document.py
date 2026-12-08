@@ -129,8 +129,8 @@ class L10nMxSatDocument(models.Model):
             self._sat_write({"sat_status": status})
         return status
 
-    def _attach_cfdi(self, move, attachment):
-        super()._attach_cfdi(move, attachment)
+    def _attach_cfdi(self, move, attachment, new=True):
+        super()._attach_cfdi(move, attachment, new=new)
         if move.l10n_mx_edi_cfdi_uuid != self.uuid:
             _logger.warning(
                 "The CFDI %s was not imported in %s, check the chatter of the bill.",
